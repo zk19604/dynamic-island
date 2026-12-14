@@ -67,6 +67,15 @@ static NSMutableDictionary<NSString *, NSArray<NSString *> *> *gArtworkKeyByApp 
 static NSString *gLastPayload = nil;
 static NSUInteger gGeneration = 0;
 static BOOL gRefreshPending = NO;
+/// A refresh is running; another request waits for it instead of
+/// cancelling it (cancelling starved the app of updates while players
+/// kept posting notifications, so playing media never showed up).
+static BOOL gRefreshing = NO;
+static BOOL gRefreshAgain = NO;
+/// Seconds to wait for one MediaRemote reply before skipping it.
+static const double kReplyTimeout = 1.0;
+static const double kRefreshTimeout = 4.0;
+static void scheduleRefresh(double delay);
 
 enum { kMRPlay = 0, kMRPause = 1, kMRTogglePlayPause = 2, kMRNextTrack = 4, kMRPreviousTrack = 5 };
 
@@ -94,7 +103,10 @@ static NSString *artworkSignature(NSDictionary *info) {
 static NSMutableDictionary *playerEntry(NSDictionary *info, BOOL isPlaying, NSString *bundleID, BOOL isSystem,
                                         NSMutableDictionary<NSString *, NSData *> *artworkOut) {
     NSString *title = jsonSafe(info[@"kMRMediaRemoteNowPlayingInfoTitle"]);
-    if (![title isKindOfClass:[NSString class]] || title.length == 0) return nil;
+    if (![title isKindOfClass:[NSString class]]) title = @"";
+    // Some players (browser video, games) play before they set a title:
+    // still show them while playing; the app falls back to the app's name.
+    if (title.length == 0 && !isPlaying) return nil;
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     out[@"title"] = title;
     out[@"artist"] = jsonSafe(info[@"kMRMediaRemoteNowPlayingInfoArtist"]) ?: @"";
@@ -193,19 +205,32 @@ static void collectOtherPlayers(NSString *systemBundleID, NSString *systemTitle,
             if (bundleID.length == 0 || [seen containsObject:bundleID]) { weakNext(); return; }
             id path = gPlayerPathCreate(origin, client, nil);
             if (!path) { weakNext(); return; }
+            // An app that never answers must not stall the whole list:
+            // move on after a timeout and ignore its late reply.
+            __block BOOL advanced = NO;
+            void (^advance)(void) = ^{
+                if (advanced) return;
+                advanced = YES;
+                if (weakNext) weakNext();
+            };
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kReplyTimeout * NSEC_PER_SEC)), q, advance);
             gGetStateForPlayer(path, q, ^(unsigned int state) {
+                if (advanced) return;
                 BOOL playing = state == kMRPlaybackStatePlaying;
                 gGetInfoForPlayer(path, false, q, ^(CFDictionaryRef cfInfo, void *unused) {
+                    if (advanced) return;
                     NSDictionary *info = [(__bridge NSDictionary *)cfInfo copy] ?: @{};
                     NSString *title = info[@"kMRMediaRemoteNowPlayingInfoTitle"];
-                    if (![title isKindOfClass:[NSString class]] || title.length == 0
-                        || (systemBundleID.length == 0 && [title isEqualToString:systemTitle])) {
-                        weakNext(); return;
+                    BOOL hasTitle = [title isKindOfClass:[NSString class]] && title.length > 0;
+                    if ((!hasTitle && !playing)
+                        || (hasTitle && systemBundleID.length == 0 && [title isEqualToString:systemTitle])) {
+                        advance(); return;
                     }
                     void (^add)(NSDictionary *) = ^(NSDictionary *full) {
+                        if (advanced) return;
                         NSMutableDictionary *entry = playerEntry(full, playing, bundleID, NO, artwork);
                         if (entry) { [players addObject:entry]; [seen addObject:bundleID]; others++; }
-                        weakNext();
+                        advance();
                     };
                     NSArray<NSString *> *cached = gArtworkKeyByApp[bundleID];
                     if (cached && [cached[0] isEqualToString:artworkSignature(info)]) {
@@ -223,9 +248,30 @@ static void collectOtherPlayers(NSString *systemBundleID, NSString *systemTitle,
     });
 }
 
+/// Ends the running refresh and starts the one that was asked for meanwhile.
+static void refreshFinished(NSUInteger generation) {
+    if (generation != gGeneration) return; // already timed out
+    gRefreshing = NO;
+    if (gRefreshAgain) {
+        gRefreshAgain = NO;
+        scheduleRefresh(0.05);
+    }
+}
+
 static void refreshNow(void) {
+    if (gRefreshing) { gRefreshAgain = YES; return; }
+    gRefreshing = YES;
     dispatch_queue_t q = dispatch_get_main_queue();
     NSUInteger generation = ++gGeneration;
+    // Safety net: if MediaRemote never answers, give up on this refresh
+    // (its late result is ignored) and try again.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kRefreshTimeout * NSEC_PER_SEC)), q, ^{
+        if (!gRefreshing || generation != gGeneration) return;
+        gGeneration++;
+        gRefreshing = NO;
+        gRefreshAgain = NO;
+        scheduleRefresh(0.1);
+    });
     gGetIsPlaying(q, ^(Boolean playing) {
         gGetInfo(q, ^(CFDictionaryRef cfInfo) {
             NSDictionary *info = [(__bridge NSDictionary *)cfInfo copy] ?: @{};
@@ -236,8 +282,9 @@ static void refreshNow(void) {
                 NSMutableDictionary *system = playerEntry(info, playing, systemID, YES, artwork);
                 if (system) [players addObject:system];
                 void (^send)(void) = ^{
-                    if (generation != gGeneration) return; // a newer refresh is running
+                    if (generation != gGeneration) return; // timed out; a newer refresh runs
                     emitPlayers(players, artwork);
+                    refreshFinished(generation);
                 };
                 if (!perPlayerAvailable()) { gOtherPlayerCount = 0; send(); return; }
                 collectOtherPlayers(systemID, system[@"title"], players, artwork, send);
@@ -253,6 +300,7 @@ static void refreshNow(void) {
 
 /// Coalesces bursts of notifications into one refresh.
 static void scheduleRefresh(double delay) {
+    if (gRefreshing) { gRefreshAgain = YES; return; }
     if (gRefreshPending) return;
     gRefreshPending = YES;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -361,14 +409,15 @@ void islandmedia_run(void *unused1, void *unused2) {
     refreshNow();
 
     // Other apps send no notifications, so poll every 2s while any exist.
-    // Otherwise a slow safety net (every 20s) in case a notification is missed.
+    // Otherwise poll every 4s: a browser or game that starts playing while
+    // another app is the system's "now playing" app posts nothing either.
     static dispatch_source_t timer;
     static unsigned int ticks = 0;
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, NSEC_PER_SEC / 2);
     dispatch_source_set_event_handler(timer, ^{
         ticks++;
-        if (gOtherPlayerCount > 0 || ticks % 10 == 0) scheduleRefresh(0);
+        if (gOtherPlayerCount > 0 || ticks % 2 == 0) scheduleRefresh(0);
     });
     dispatch_resume(timer);
 

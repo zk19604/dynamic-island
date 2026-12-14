@@ -82,10 +82,12 @@ struct NowPlayingRow: View {
                 .help("Open \(service.appName(for: player) ?? "player")")
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(player.title)
+                Text(service.displayTitle(for: player))
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
-                let subtitle = player.artist.isEmpty ? (service.appName(for: player) ?? player.album) : player.artist
+                let subtitle = player.artist.isEmpty
+                    ? (player.title.isEmpty ? player.album : (service.appName(for: player) ?? player.album))
+                    : player.artist
                 if !subtitle.isEmpty {
                     Text(subtitle)
                         .font(.system(size: 11))

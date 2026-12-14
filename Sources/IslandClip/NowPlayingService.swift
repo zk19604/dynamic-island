@@ -75,6 +75,9 @@ final class NowPlayingService: ObservableObject {
     private var lastPlayingAt: [String: Date] = [:]
     private var appearanceOrder: [String] = []
     private var iconCache: [String: NSImage] = [:]
+    /// Launch Services lookups are slow enough to cause hitches when views
+    /// ask on every render, so app names are cached too.
+    private var nameCache: [String: String] = [:]
     private let parseQueue = DispatchQueue(label: "islandclip.nowplaying")
 
     func start() {
@@ -165,9 +168,18 @@ final class NowPlayingService: ObservableObject {
     }
 
     func appName(for player: NowPlayingInfo) -> String? {
-        guard let id = player.bundleID,
-              let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return nil }
-        return FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        guard let id = player.bundleID else { return nil }
+        if let cached = nameCache[id] { return cached }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) else { return nil }
+        let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        nameCache[id] = name
+        return name
+    }
+
+    /// The track title, or the app's name for media that has none yet.
+    func displayTitle(for player: NowPlayingInfo) -> String {
+        if !player.title.isEmpty { return player.title }
+        return appName(for: player) ?? "Now Playing"
     }
 
     func artwork(for player: NowPlayingInfo) -> NSImage? {
@@ -290,12 +302,15 @@ final class NowPlayingService: ObservableObject {
         if players != ordered { players = ordered }
         if info != primary { info = primary }
 
+        // Assign only real changes: every @Published write re-renders the
+        // views that observe this service, even when the value is the same.
         let art = primary?.artworkID.flatMap { artworks[$0] }
         if artwork !== art?.image { artwork = art?.image }
-        accentColor = art?.color ?? .white
-        accentColorOnLight = art?.onLight ?? Color(white: 0.25)
+        let color = art?.color ?? .white
+        let onLight = art?.onLight ?? Color(white: 0.25)
+        if accentColor != color { accentColor = color }
+        if accentColorOnLight != onLight { accentColorOnLight = onLight }
 
-        // Drop artwork nobody shows any more.
         // Drop artwork nobody shows any more; ask the helper to resend
         // images when they come back.
         if artworks.count > 30 {

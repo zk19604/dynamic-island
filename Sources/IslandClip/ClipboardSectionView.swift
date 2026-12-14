@@ -215,7 +215,9 @@ struct ClipRow: View {
 
     private var preview: String {
         // Long items: only the start is rendered; the tooltip has more.
-        String(item.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(400))
+        // Trim a slice, not the whole item: items can be 200,000 characters
+        // and this runs on every hover redraw.
+        String(item.text.drop(while: \.isWhitespace).prefix(400)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private var relativeTime: String {
